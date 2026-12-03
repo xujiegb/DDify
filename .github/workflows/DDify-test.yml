@@ -868,11 +868,11 @@ jobs:
           start_vm
           wait_os source "$SOURCE_OS" 900
           if [ "$REQUESTED_SOURCE_OS" = rocky ]; then
-              echo '[source provisioning] Install official Rocky 10 on the exact 9.5 GB disk'
+              echo "[source provisioning] Install official Rocky 10 on the exact $DISK_BYTES byte disk"
               # Separate provisioning step, not counted as the measured test.
               # The actual Rocky -> target test below still uses serial root
               # login, pinned download, independent target SSH key and reboot.
-              ssh_guest source 'if ! command -v curl >/dev/null 2>&1; then env ASSUME_ALWAYS_YES=yes pkg bootstrap && env ASSUME_ALWAYS_YES=yes pkg install curl; fi'
+              SSH_TIMEOUT=900s ssh_guest source 'if ! command -v curl >/dev/null 2>&1; then env ASSUME_ALWAYS_YES=yes pkg bootstrap && env ASSUME_ALWAYS_YES=yes pkg install curl; fi'
               ssh_guest source "curl -fL --retry 3 --proto '=https' --proto-redir '=https' -o /root/ddify-prep.sh '$SCRIPT_URL' && test \"\$(sha256 -q /root/ddify-prep.sh)\" = '$SCRIPT_SHA256' && sh -n /root/ddify-prep.sh"
               ssh_guest source "umask 077; printf '%s\n' '$source_key' > /root/ddify-prep.pub; nohup sh -c 'printf \"1\\n\" | env DDIFY_ASSUME_SECURE_BOOT_DISABLED=1 sh /root/ddify-prep.sh rocky 10 --disk /dev/vtbd0 --ssh-key /root/ddify-prep.pub --web-port 18080' </dev/null >/root/ddify-prep.log 2>&1 &"
               SOURCE_OS=rocky
@@ -894,7 +894,7 @@ jobs:
               shutdown_vm source
               start_vm
               wait_os source rocky 900
-              echo '[source provisioning] PASS: Rocky boots on exact 9.5 GB disk'
+              echo "[source provisioning] PASS: Rocky boots on the exact $DISK_BYTES byte disk"
           fi
           SOURCE_OS=$REQUESTED_SOURCE_OS
           export SOURCE_OS
@@ -1181,7 +1181,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qemu-${{ matrix.source }}-to-${{ matrix.target }}-${{ matrix.version || 'custom' }}
+          name: qemu-${{ matrix.source }}-to-${{ matrix.target }}-${{ matrix.version || 'custom' }}${{ matrix.interactive && '-tui' || '' }}
           path: ${{ runner.temp }}/ddify-qemu/logs/
           if-no-files-found: warn
           retention-days: 7
