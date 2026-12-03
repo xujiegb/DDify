@@ -23,9 +23,134 @@ info() {
     echo "==> $*" >&2
 }
 
+# Host-only terminal presentation. No alternate screen, cursor hiding,
+# Bash, dialog, whiptail or extra package is required. Pipe/serial output
+# remains line-oriented and installer-phase output is unchanged.
+UI_TTY=0
+UI_COLOR=0
+UI_WIDTH=64
+UI_LOG_DIR=""
+UI_ACTIVE_LOG=""
+UI_STEP=0
+HOST_BOOT_BACKEND=""
+HOST_BOOT_PREVIOUS=""
+HOST_EFI_BOOT_ORDER=""
+HOST_EFI_BOOT_NUMBER=""
+HOST_BOOT_OVERLAY=""
+
+ui_init() {
+    local cols
+    if [ -t 0 ] && [ -t 2 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] &&
+        [ -z "${CI:-}" ]; then
+        UI_TTY=1
+        [ -n "${NO_COLOR:-}" ] || UI_COLOR=1
+        cols=$(stty size 2>/dev/null | awk '{print $2}') || cols=""
+        if match_ere "$cols" '^[0-9]{1,4}$' && [ "$cols" -ge 24 ]; then
+            UI_WIDTH="$cols"
+            [ "$UI_WIDTH" -le 76 ] || UI_WIDTH=76
+        fi
+        exec 3>&2
+        UI_LOG_DIR=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/ddify-ui.XXXXXX") ||
+            error "Cannot create private terminal log workspace"
+    fi
+    ui_rule
+    ui_heading "DDify | System reinstall"
+    printf '  Prepare an Alpine rescue boot, then install the target OS.\n' >&2
+    printf '  CLI presets are displayed and do not require repeated input.\n' >&2
+    ui_rule
+}
+
+ui_exit() {
+    local rc="$1"
+    trap - 0
+    if [ -n "$HOST_BOOT_OVERLAY" ]; then
+        rm -f "$HOST_BOOT_OVERLAY" || warn "Could not remove the rescue overlay from the boot filesystem"
+        sync
+    fi
+    if [ -n "$HOST_BOOT_BACKEND" ]; then
+        rollback_rescue_boot || warn "Could not restore all previous boot settings; verify the next boot before restarting"
+    fi
+    if [ "$rc" -ne 0 ] && [ -n "$UI_ACTIVE_LOG" ] && [ -f "$UI_ACTIVE_LOG" ]; then
+        printf '\n  [FAILED] %s\n' "$UI_ACTIVE_LOG" >&3
+        tail -n 35 "$UI_ACTIVE_LOG" >&3 || :
+        printf '  Diagnostic logs: %s\n' "$UI_LOG_DIR" >&3
+    elif [ -n "$UI_LOG_DIR" ]; then
+        rm -rf "$UI_LOG_DIR" || :
+    fi
+    exit "$rc"
+}
+
+ui_rule() {
+    printf '+' >&2
+    printf '%*s' "$((UI_WIDTH - 2))" '' | tr ' ' '-' >&2
+    printf '+\n' >&2
+}
+
+ui_heading() {
+    if [ "$UI_COLOR" = 1 ]; then
+        printf '\033[1;36m%s\033[0m\n' "$*" >&2
+    else
+        printf '%s\n' "$*" >&2
+    fi
+}
+
+ui_step() {
+    local filled rest
+    UI_STEP="$1"
+    shift
+    filled=$(printf '%*s' "$UI_STEP" '' | tr ' ' '#')
+    rest=$(printf '%*s' "$((5 - UI_STEP))" '' | tr ' ' '-')
+    printf '\n' >&2
+    ui_heading "[$filled$rest] $UI_STEP/5  $*"
+    ui_rule
+}
+
+ui_ok() {
+    if [ "$UI_COLOR" = 1 ]; then
+        printf '  \033[32m[OK]\033[0m %s\n' "$*" >&2
+    else
+        printf '  [OK] %s\n' "$*" >&2
+    fi
+}
+
+ui_field() {
+    # Prevent control characters in user-supplied URLs and device metadata
+    # from being interpreted as terminal escape sequences.
+    local value
+    value=$(printf '%s' "$2" | tr -d '\000-\037\177')
+    printf '  %-15s %s\n' "$1" "$value" >&2
+}
+
+ui_task() {
+    local title="$1" logname="$2"
+    shift 2
+    printf '  > %s\n' "$title" >&2
+    if [ "$UI_TTY" = 1 ]; then
+        UI_ACTIVE_LOG="$UI_LOG_DIR/$logname.log"
+        # Keep execution in the current shell so assignments survive.
+        # Do not call in an if/|| context: retain normal errexit behavior.
+        "$@" >"$UI_ACTIVE_LOG" 2>&1
+        # Surface safety warnings even when verbose successful task output is hidden.
+        awk '/^WARN: / {print "  [!] " substr($0,7)}' "$UI_ACTIVE_LOG" >&2
+        UI_ACTIVE_LOG=""
+    else
+        "$@"
+    fi
+    ui_ok "$title"
+}
+
+ui_notice() {
+    if [ "$UI_COLOR" = 1 ]; then
+        printf '  \033[1;33m[!]\033[0m %s\n' "$*" >&2
+    else
+        printf '  [!] %s\n' "$*" >&2
+    fi
+}
+
 usage() {
     cat <<EOF
 Usage:
+  $SCRIPT_NAME                          Interactive setup (terminal only)
   $SCRIPT_NAME freebsd 14|15 [options]
   $SCRIPT_NAME rocky 10 [options]
   $SCRIPT_NAME almalinux 10 [options]
@@ -34,15 +159,19 @@ Usage:
   $SCRIPT_NAME redhat --img URL [options]
 
 Options:
-  --disk DEVICE          Target disk; auto-detected when omitted
+  --disk DEVICE          Target disk; automatically selected when omitted
   --img URL              Override qcow2/qcow2.xz or FreeBSD raw.xz image URL
-  --password PASSWORD    Root password
+  --password PASSWORD    Root password (alias: --passwd)
   --ssh-key KEY          Public key, file, URL, github:user or gitlab:user; repeatable
+                         Alias: --public-key
   --ssh-port PORT        SSH port (default 22)
   --web-port PORT        Write /etc/reinstall-web-port through NoCloud
   --frpc-toml PATH|URL   Embed/download FRPC config
   --post-install-hook P  Run hook after image/NoCloud write
 
+Run with no arguments to configure the installation interactively.
+Provided CLI values are displayed in the TUI and their prompts are skipped.
+Unspecified settings can be entered interactively; pipes use existing defaults.
 If neither password nor SSH key is given, an empty password prompt generates a random password.
 EOF
     exit 0
@@ -63,7 +192,6 @@ to_upper() {
 }
 
 prompt_secret() (
-    printf '%s' "$1" >&2
     if [ -t 0 ]; then
         saved=$(stty -g) || exit 1
         trap 'stty "$saved" 2>/dev/null || true; printf "\n" >&2' 0
@@ -71,6 +199,7 @@ prompt_secret() (
         trap 'exit 143' 15
         stty -echo || exit 1
     fi
+    printf '%s' "$1" >&2
     IFS= read -r secret || exit 1
     printf '%s' "$secret"
 )
@@ -82,7 +211,7 @@ is_port_valid() {
 http_download() {
     local url="$1" dst="$2" tmp
     tmp="${dst}.part.$$"
-    { case "$url" in https://*) true ;; *) false ;; esac; } || error "Downloads require HTTPS: $url"
+    { case "$url" in https://*) true ;; *) false ;; esac; } || error "Downloads require HTTPS"
     rm -f "$tmp"
 
     if command -v curl >/dev/null 2>&1; then
@@ -96,7 +225,7 @@ http_download() {
             return 1
         fi
     else
-        error "Secure download requires curl or wget with --https-only: $url"
+        error "Secure download requires curl or wget with --https-only"
     fi
 
     mv -f "$tmp" "$dst"
@@ -104,33 +233,52 @@ http_download() {
 
 http_download_stdout() {
     if command -v curl >/dev/null 2>&1; then
-        curl -fL --progress-bar --proto '=https' --proto-redir '=https' --tlsv1.2 "$1"
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "$1" 2>/dev/null
     elif command -v wget >/dev/null 2>&1; then
-        wget --https-only -qO- "$1"
+        wget --https-only -qO- "$1" 2>/dev/null
     else
         return 1
     fi
 }
 
 http_content_length() {
-    local url="$1"
+    local url="$1" headers length
 
     if command -v curl >/dev/null 2>&1; then
-        curl -fsIL --proto '=https' --proto-redir '=https' "$url" | awk '
-            /^HTTP\// { n="" }
-            /^[Cc]ontent-[Ll]ength:/ { gsub("\r", "", $2); n=$2 }
-            END { if (n != "") print n }
-        '
+        if headers=$(curl -fsIL --connect-timeout 15 --max-time 60 \
+                --proto '=https' --proto-redir '=https' "$url" 2>/dev/null); then
+            length=$(printf '%s\n' "$headers" | awk '
+                /^HTTP\// { n="" }
+                tolower($1) == "content-length:" { sub(/\r$/, "", $2); n=$2 }
+                END { if (n ~ /^[0-9]+$/ && n > 0) print n }
+            ')
+            if [ -n "$length" ]; then printf '%s\n' "$length"; return 0; fi
+        fi
+        # Signed GET URLs can reject HEAD. A one-byte range gives us a bounded
+        # probe and the full resource length in Content-Range.
+        headers=$(curl -fsSL --connect-timeout 15 --max-time 60 --range 0-0 --max-filesize 1 \
+            --proto '=https' --proto-redir '=https' -D - -o /dev/null "$url" 2>/dev/null) || return 1
+        length=$(printf '%s\n' "$headers" | awk '
+            { sub(/\r$/, "") }
+            /^HTTP\// { status=$2; n="" }
+            tolower($1) == "content-range:" && $2 == "bytes" {
+                if ($3 ~ /^0-0\/[0-9]+$/) n=substr($3,5)
+            }
+            END { if (status == 206 && n > 0) print n }
+        ')
+        [ -n "$length" ] || return 1
+        printf '%s\n' "$length"
         return 0
     fi
 
     if command -v wget >/dev/null 2>&1; then
-        wget --https-only --server-response --spider "$url" 2>&1 | awk '
+        headers=$(wget --https-only --server-response --spider --tries=1 --timeout=20 "$url" 2>&1) || return 1
+        printf '%s\n' "$headers" | awk '
             /^[[:space:]]*HTTP\// { n="" }
-            /^  [Cc]ontent-[Ll]ength:/ { gsub("\r", "", $2); n=$2 }
-            END { if (n != "") print n }
+            tolower($1) == "content-length:" { sub(/\r$/, "", $2); n=$2 }
+            END { if (n ~ /^[0-9]+$/ && n > 0) print n; else exit 1 }
         '
-        return 0
+        return
     fi
 
     return 1
@@ -743,19 +891,16 @@ freebsd_provider_to_disk() {
 
 print_disk_candidates() {
     [ -n "$DISK_CANDIDATE_LINES" ] || return 0
-    echo
-    echo "Detected target disk candidates:"
-    printf '%s\n' "$DISK_CANDIDATE_LINES"
-    echo
-    echo "Recommended disk: $AUTO_DETECTED_DISK"
-    echo "Reason: $AUTO_DETECT_REASON"
-    echo
+    ui_heading "  Detected disks"
+    printf '%s\n' "$DISK_CANDIDATE_LINES" >&2
+    ui_field "Auto-selected" "$AUTO_DETECTED_DISK"
+    ui_field "Reason" "$AUTO_DETECT_REASON"
 }
 
 candidate_add() {
     local path="$1" size="$2" tags="${3:-}" note="${4:-}" line
     DISK_CANDIDATE_COUNT=$((DISK_CANDIDATE_COUNT + 1))
-    line=$(printf '  [%d] %-16s size=%s bytes' "$DISK_CANDIDATE_COUNT" "$path" "$size")
+    line=$(printf '  [%d] %-16s %s' "$DISK_CANDIDATE_COUNT" "$path" "$(awk -v n="$size" 'BEGIN {printf "%.2f GB", n / 1000000000}')")
     [ -z "$tags" ] || line="$line markers:$tags"
     [ -z "$note" ] || line="$line ($note)"
     DISK_CANDIDATE_LINES="${DISK_CANDIDATE_LINES:+$DISK_CANDIDATE_LINES$NL}$line"
@@ -927,7 +1072,7 @@ parse_ssh_key() {
             rm -f "$tmp"
             error "SSH public key failed cryptographic encoding validation"
         }
-        info "Validated SSH public key: $fingerprint"
+        info "Validated SSH public key: $(printf '%s\n' "$fingerprint" | awk '{print $2}')"
         accepted="${accepted:+$accepted$NL}$line"
     done <<DDIFY_INPUT_17
 $text
@@ -1521,7 +1666,8 @@ ALPINE_KERNEL_FLAVOR="virt"
 GRUB_SCRIPT_PATH=""
 GRUB_CFG_PATH=""
 GRUB_MKCONFIG_CMD=""
-GRUB_REBOOT_CMD=""
+GRUB_EDITENV_CMD=""
+GRUB_ENV_PATH=""
 CURRENT_CONSOLE_ARGS=""
 AUTO_YES=0
 PASSWORD_TO_DISPLAY=""
@@ -1764,12 +1910,12 @@ ensure_grub_tools() {
         error "grub-mkconfig not found"
     fi
 
-    if command -v grub2-reboot >/dev/null 2>&1; then
-        GRUB_REBOOT_CMD="grub2-reboot"
-    elif command -v grub-reboot >/dev/null 2>&1; then
-        GRUB_REBOOT_CMD="grub-reboot"
+    if command -v grub2-editenv >/dev/null 2>&1; then
+        GRUB_EDITENV_CMD="grub2-editenv"
+    elif command -v grub-editenv >/dev/null 2>&1; then
+        GRUB_EDITENV_CMD="grub-editenv"
     else
-        error "grub-reboot not found"
+        error "grub-editenv not found"
     fi
 
     [ -d /etc/grub.d ] || error "/etc/grub.d not found"
@@ -1782,6 +1928,7 @@ ensure_grub_tools() {
     else
         error "GRUB config not found"
     fi
+    GRUB_ENV_PATH="${GRUB_CFG_PATH%/*}/grubenv"
 }
 
 ensure_freebsd_boot_tools() {
@@ -2371,6 +2518,7 @@ EOF
         { ! [ -e "$existing_apkovl" ] || [ "$existing_apkovl" = "$ALPINE_APKOVL_ABS" ]; } || \
             error "Another apkovl exists on the boot filesystem: $existing_apkovl"
     done
+    HOST_BOOT_OVERLAY="$ALPINE_APKOVL_ABS"
     tar -C "$ovl_dir" -czf "$ALPINE_APKOVL_ABS" .
     chmod 0600 "$ALPINE_APKOVL_ABS" || error "Cannot restrict apkovl permissions"
     if [ "$(stat -c %a "$ALPINE_APKOVL_ABS" 2>/dev/null || stat -f %Lp "$ALPINE_APKOVL_ABS" 2>/dev/null)" != 600 ]; then
@@ -2421,7 +2569,22 @@ EOF
     "$GRUB_MKCONFIG_CMD" -o "$GRUB_CFG_PATH" >/dev/null
 
     info "Scheduling one-time GRUB boot into: ${ALPINE_ENTRY_TITLE}"
-    "$GRUB_REBOOT_CMD" ddify-reinstall-alpine
+    schedule_grub_next_entry
+}
+
+schedule_grub_next_entry() {
+    [ -e "$GRUB_ENV_PATH" ] || "$GRUB_EDITENV_CMD" "$GRUB_ENV_PATH" create
+    HOST_BOOT_PREVIOUS=$(grub_next_entry) || error "Cannot read the current GRUB next entry"
+    [ "$HOST_BOOT_PREVIOUS" != ddify-reinstall-alpine ] || error "An Alpine reinstall is already scheduled in GRUB"
+    HOST_BOOT_BACKEND=grub
+    "$GRUB_EDITENV_CMD" "$GRUB_ENV_PATH" set next_entry=ddify-reinstall-alpine
+    [ "$(grub_next_entry)" = ddify-reinstall-alpine ] || error "Could not verify the GRUB next entry"
+}
+
+grub_next_entry() {
+    local entries
+    entries=$("$GRUB_EDITENV_CMD" "$GRUB_ENV_PATH" list) || return 1
+    printf '%s\n' "$entries" | sed -n 's/^next_entry=//p'
 }
 
 freebsd_grub_arch() {
@@ -2587,12 +2750,18 @@ install_freebsd_bootnext_entry() {
     order=$(efi_bootorder) || error "Cannot read original UEFI BootOrder"
     match_ere "$order" '^[0-9A-F]{4}(,[0-9A-F]{4})*$' ||
         error "Could not safely capture the original UEFI BootOrder"
+    HOST_BOOT_PREVIOUS=$(efi_bootnext_number) || error "Cannot read original UEFI BootNext"
+    { [ -z "$HOST_BOOT_PREVIOUS" ] || match_ere "$HOST_BOOT_PREVIOUS" '^[0-9A-F]{4}$'; } || \
+        error "Could not safely capture the original UEFI BootNext"
 
     before=$(efi_boot_variable_numbers) || error "Cannot enumerate EFI boot variables"
     [ -n "$before" ] || error "EFI boot variable inventory is empty"
     num=$(efi_choose_boot_number "$before" "$order") || error "No unused EFI boot number"
     match_ere "$num" '^[0-9A-F]{4}$' || error "Invalid EFI boot number"
     info "Creating one-time Alpine boot entry Boot$num"
+    HOST_BOOT_BACKEND=efi
+    HOST_EFI_BOOT_ORDER="$order"
+    HOST_EFI_BOOT_NUMBER="$num"
     if ! created=$(efibootmgr -a -c -b "$num" -l "$ALPINE_FREEBSD_GRUB_EFI_ABS" -L "$ALPINE_ENTRY_TITLE" 2>&1); then
         printf '%s\n' "$created" >&2
         error "Failed to create UEFI boot entry"
@@ -2602,25 +2771,54 @@ install_freebsd_bootnext_entry() {
     # Restore the original order immediately, before any further validation.
     # Only this explicitly reserved and successfully created entry may be
     # removed on rollback. Never delete an existing entry by its label.
-    if ! efibootmgr -o "$order" >/dev/null; then
-        efibootmgr -B -b "$num" >/dev/null 2>&1 || true
-        error "Failed to restore original UEFI BootOrder"
-    fi
+    efibootmgr -o "$order" >/dev/null || error "Failed to restore original UEFI BootOrder"
     current=$(efi_bootorder) || error "Cannot verify restored UEFI BootOrder"
     [ "$current" = "$order" ] || error "UEFI BootOrder changed unexpectedly: $current"
     after=$(efi_boot_variable_numbers) || error "Cannot verify new EFI variable"
     if ! printf '%s\n' "$after" | grep -Fxq "$num" ||
        ! efi_verify_created_entry "$created" "$num" "$ALPINE_ENTRY_TITLE"; then
-        efibootmgr -B -b "$num" >/dev/null 2>&1 || true
         error "New UEFI boot variable or active entry label could not be verified"
     fi
-    if ! efibootmgr -n -b "$num" >/dev/null; then
-        efibootmgr -B -b "$num" >/dev/null 2>&1 || true
-        error "Failed to set BootNext=$num"
-    fi
+    efibootmgr -n -b "$num" >/dev/null || error "Failed to set BootNext=$num"
     bootnext=$(efi_bootnext_number) || error "Cannot verify BootNext"
     [ "$bootnext" = "$num" ] || error "BootNext verification failed: $bootnext != $num"
     info "BootNext=$num ($ALPINE_ENTRY_TITLE); original BootOrder preserved"
+}
+
+rollback_rescue_boot() {
+    local current listing rc=0
+    case "$HOST_BOOT_BACKEND" in
+        grub)
+            current=$(grub_next_entry) || return 1
+            if [ "$current" = ddify-reinstall-alpine ]; then
+                if [ -n "$HOST_BOOT_PREVIOUS" ]; then
+                    "$GRUB_EDITENV_CMD" "$GRUB_ENV_PATH" set "next_entry=$HOST_BOOT_PREVIOUS" || return 1
+                else
+                    "$GRUB_EDITENV_CMD" "$GRUB_ENV_PATH" unset next_entry || return 1
+                fi
+                [ "$(grub_next_entry)" = "$HOST_BOOT_PREVIOUS" ] || return 1
+            fi
+            ;;
+        efi)
+            listing=$(efibootmgr) || return 1
+            efi_verify_created_entry "$listing" "$HOST_EFI_BOOT_NUMBER" "$ALPINE_ENTRY_TITLE" || return 0
+            current=$(efi_bootnext_number) || return 1
+            if [ "$current" = "$HOST_EFI_BOOT_NUMBER" ]; then
+                if [ -n "$HOST_BOOT_PREVIOUS" ]; then
+                    efibootmgr -n -b "$HOST_BOOT_PREVIOUS" >/dev/null || return 1
+                else
+                    efibootmgr -N >/dev/null || return 1
+                fi
+                [ "$(efi_bootnext_number)" = "$HOST_BOOT_PREVIOUS" ] || return 1
+            fi
+            current=$(efi_bootorder) || return 1
+            [ "$current" = "$HOST_EFI_BOOT_ORDER" ] || \
+                efibootmgr -o "$HOST_EFI_BOOT_ORDER" >/dev/null || rc=1
+            efibootmgr -B -b "$HOST_EFI_BOOT_NUMBER" >/dev/null || rc=1
+            ;;
+    esac
+    sync
+    return "$rc"
 }
 
 check_secure_boot() {
@@ -2693,8 +2891,7 @@ check_secure_boot() {
 }
 
 prepare_and_boot_alpine_ram() {
-    check_secure_boot
-    prepare_alpine_paths
+    ui_task "Locate rescue boot partition" boot-paths prepare_alpine_paths
     local boot_disk
     if [ "$OS" = Linux ]; then
         boot_disk=$(linux_source_to_disk "$PLAN_EFI_PART" || true)
@@ -2703,29 +2900,35 @@ prepare_and_boot_alpine_ram() {
     fi
     { [ -n "$boot_disk" ] && [ "$boot_disk" = "$DISK" ]; } || \
         error "Bootstrap partition is not on target disk $DISK; refusing unsafe cross-disk install"
-    download_alpine_ram_files
-    build_alpine_apkovl
+    ui_task "Download Alpine kernel and initramfs" alpine-download download_alpine_ram_files
+    ui_task "Build rescue configuration" alpine-overlay build_alpine_apkovl
 
     case "$OS" in
         Linux)
-            install_grub_entry_for_alpine
+            ui_task "Configure one-time GRUB boot" grub-entry install_grub_entry_for_alpine
+            ui_rule
+            ui_ok "Rescue boot is ready"
             info "Rebooting into one-time GRUB entry: $ALPINE_ENTRY_TITLE"
             sync
             sleep 2
-            reboot
+            reboot || error "Could not reboot into Alpine rescue"
             ;;
         FreeBSD)
-            build_freebsd_grub_efi
-            install_freebsd_bootnext_entry
+            ui_task "Build FreeBSD GRUB EFI loader" grub-efi build_freebsd_grub_efi
+            ui_task "Configure one-time UEFI boot" bootnext install_freebsd_bootnext_entry
+            ui_rule
+            ui_ok "Rescue boot is ready"
             info "Rebooting into one-time UEFI entry: $ALPINE_ENTRY_TITLE"
             sync
             sleep 2
-            shutdown -r now
+            shutdown -r now || error "Could not reboot into Alpine rescue"
             ;;
         *)
             error "Unsupported bootstrap host: $OS"
             ;;
     esac
+    HOST_BOOT_BACKEND=""
+    HOST_BOOT_OVERLAY=""
 }
 
 # ----------------- installer execution -----------------
@@ -3142,7 +3345,7 @@ prepare_image_validation() {
     fi
     calculate_disk_staging_budget
     if ! image_is_freebsd_raw; then
-        probe_remote_qcow_virtual_size >/dev/null || error "Cannot read remote QCOW2 header before disk commit"
+        probe_remote_qcow_virtual_size >/dev/null || error "Unsupported or unreadable remote QCOW2 header before disk commit"
     fi
 }
 
@@ -3161,7 +3364,7 @@ download_target_image_in_alpine() {
     rm -f "$tmp"
     { case "$IMG_URL" in https://*) true ;; *) false ;; esac; } || error "Target image must use HTTPS"
     { [ -n "${IMAGE_HASH_ALGO:-}" ] || [ -z "${IMAGE_HASH_EXPECTED:-}" ]; } || error "Missing image checksum algorithm"
-    info "Downloading target image to verified workspace: $IMG_URL"
+    info "Downloading target image to verified workspace: $(ui_display_url "$IMG_URL")"
     local limit="${IMAGE_DOWNLOAD_LIMIT_BYTES:?missing image staging limit}"
     { match_ere "$limit" '^[0-9]+$' && [ "$limit" -gt 0 ]; } || error "Invalid image download limit"
 
@@ -3170,13 +3373,13 @@ download_target_image_in_alpine() {
         error "Remote image exceeds available validated staging budget: ${remote_size} > ${limit} bytes"
     fi
 
-    if { case "$IMG_URL" in *.xz) true ;; *) false ;; esac; }; then
+    if { case "${IMG_URL%%[?#]*}" in *.xz) true ;; *) false ;; esac; }; then
         if [ -n "$IMAGE_HASH_EXPECTED" ]; then
             fifo="$INSTALL_TMPDIR/image-checksum.fifo"
             mkfifo "$fifo" || error "Could not create image checksum pipe"
             "${IMAGE_HASH_ALGO}sum" <"$fifo" >"$INSTALL_TMPDIR/image-hash" &
             hash_pid=$!
-            if ! curl -fL --progress-bar --proto '=https' --proto-redir '=https' "$IMG_URL" |
+            if ! curl -fsSL --proto '=https' --proto-redir '=https' "$IMG_URL" 2>/dev/null |
                     tee "$fifo" | xz --threads=1 --memlimit-decompress=128MiB -dc | bounded_image_copy "$limit" >"$tmp"; then
                 rm -f "$tmp" "$fifo"
                 wait "$hash_pid" || true
@@ -3186,12 +3389,12 @@ download_target_image_in_alpine() {
             rm -f "$fifo"
             digest=$(awk '{print $1; exit}' "$INSTALL_TMPDIR/image-hash")
         else
-            curl -fL --progress-bar --proto '=https' --proto-redir '=https' "$IMG_URL" |
+            curl -fsSL --proto '=https' --proto-redir '=https' "$IMG_URL" 2>/dev/null |
                 xz --threads=1 --memlimit-decompress=128MiB -dc | bounded_image_copy "$limit" >"$tmp" ||
                 error "Failed to download/decompress target image"
         fi
     else
-        curl -fL --progress-bar --max-filesize "$limit" --proto '=https' --proto-redir '=https' "$IMG_URL" -o "$tmp" ||
+        curl -fsSL --max-filesize "$limit" --proto '=https' --proto-redir '=https' "$IMG_URL" -o "$tmp" 2>/dev/null ||
             error "Failed to download target image"
         [ -z "$IMAGE_HASH_EXPECTED" ] ||
             digest=$("${IMAGE_HASH_ALGO}sum" "$tmp" | awk '{print $1}')
@@ -3426,7 +3629,7 @@ installer_stage_optional_inputs() {
     local dst="$INSTALL_TMPDIR/frpc.toml"
     { case "$FRPC_TOML" in https://*) true ;; *) false ;; esac; } || error "FRPC config URL must use HTTPS"
     info "Downloading FRPC config"
-    http_download "$FRPC_TOML" "$dst" || error "Failed to download FRPC config"
+    http_download "$FRPC_TOML" "$dst" 2>/dev/null || error "Failed to download FRPC config"
     FRPC_TOML="$dst"
 }
 
@@ -3493,7 +3696,7 @@ validate_linux_source() {
 
 image_is_freebsd_raw() {
     [ "$TARGET_OS" = freebsd ] || return 1
-    case "$IMG_URL" in *.raw.xz) return 0 ;; *) return 1 ;; esac
+    case "${IMG_URL%%[?#]*}" in *.raw.xz) return 0 ;; *) return 1 ;; esac
 }
 
 # Disk staging is the sole installation path and is deliberately destructive.
@@ -3502,12 +3705,14 @@ image_is_freebsd_raw() {
 calculate_disk_staging_budget() {
     local payload bytes disk_bytes
     payload=$(http_content_length "$IMG_URL") || error "Cannot determine image transfer size"
-    case "$payload" in ''|*[!0-9]*) error "Missing image Content-Length" ;; esac
-    [ "$payload" -gt 0 ] || error "Empty image"
+    match_ere "$payload" '^[0-9]{1,15}$' || error "Invalid image transfer size"
+    payload=$(printf '%s\n' "$payload" | sed 's/^0*//')
+    [ -n "$payload" ] || error "Empty image"
+    IMAGE_TRANSFER_BYTES="$payload"
     if image_is_freebsd_raw; then
         bytes=$((payload + 192 * 1024 * 1024))
     else
-        case "$IMG_URL" in
+        case "${IMG_URL%%[?#]*}" in
             *.qcow2.xz)
                 # The decompressed length is not known from HTTP Content-Length.
                 # Keep the existing bounded fallback for custom compressed QCOW2.
@@ -3525,9 +3730,9 @@ calculate_disk_staging_budget() {
     info "Disk staging budget: $TEMP_STAGE_SIZE_MIB MiB (download $payload bytes)"
 }
 
-set_disk_download_limit() {
+set_image_download_limit() {
     local available
-    available=$(df -B1 --output=avail "$TEMP_STAGE_MNT" | awk 'NR==2 {print $1}')
+    available=$(df -B1 --output=avail "$1" | awk 'NR==2 {print $1}')
     case "$available" in ''|*[!0-9]*) error "Cannot determine staging filesystem space" ;; esac
     [ "$available" -gt $((32 * 1048576)) ] || error "Insufficient staging filesystem space"
     IMAGE_DOWNLOAD_LIMIT_BYTES=$((available - 32 * 1048576))
@@ -3647,13 +3852,33 @@ commit_disk_and_prepare_source() {
     validate_target_capacity
     planned_stage_boundary
     planned="$TEMP_STAGE_START_BYTES"
+    prevalidate_custom_image
+    [ -n "$STAGED_IMAGE" ] || warn "Disk staging erases the original system before full image verification"
     confirm_destructive_write
     release_rescue_boot_media "$DISK"
     assert_target_disk_idle "$DISK"
     prepare_fixed_temp_staging_partition
     [ "$TEMP_STAGE_START_BYTES" -ge "$planned" ] || error "Actual staging boundary is smaller than validated plan"
-    set_disk_download_limit
-    stage_source_image "$TEMP_STAGE_MNT"
+    if [ -z "$STAGED_IMAGE" ]; then
+        set_image_download_limit "$TEMP_STAGE_MNT"
+        stage_source_image "$TEMP_STAGE_MNT"
+        validate_staged_source
+    fi
+}
+
+prevalidate_custom_image() {
+    [ "$IMAGE_BUILTIN" = 0 ] || return 0
+    set_image_download_limit "$INSTALL_TMPDIR"
+    # Reserve headroom for a compressed custom image's bounded expansion.
+    # Larger images retain the low-memory disk-staging path.
+    local required="$IMAGE_TRANSFER_BYTES"
+    case "${IMG_URL%%[?#]*}" in *.xz) required="$TEMP_STAGE_SIZE_BYTES" ;; esac
+    if [ "$required" -gt "$IMAGE_DOWNLOAD_LIMIT_BYTES" ]; then
+        warn "Custom image exceeds the pre-commit workspace; full layout verification will use destructive disk staging"
+        return 0
+    fi
+    info "Validating the custom image in the rescue workspace before disk commit"
+    stage_source_image "$INSTALL_TMPDIR"
     validate_staged_source
 }
 
@@ -4390,13 +4615,12 @@ DDIFY_INPUT_22
 
 do_install() {
     info "Installing $TARGET_OS ${TARGET_VER:-} to $DISK"
-    info "Image: $IMG_URL"
+    info "Image: $(ui_display_url "$IMG_URL")"
     info "[1/5] Prepare rescue workspace and verify image metadata"
     installer_workspace
     installer_stage_optional_inputs
     prepare_image_validation
     info "[2/5] Check disk staging prerequisites"
-    warn "Disk staging erases the original system before the full image is downloaded and verified"
     info "[3/5] Commit disk and install operating system"
     commit_disk_and_prepare_source
     if image_is_freebsd_raw; then
@@ -4438,17 +4662,204 @@ target_versions() {
     esac
 }
 
-parse_target() {
-    [ $# -gt 0 ] || error "Missing target OS"
-    TARGET_OS=$(to_lower "$1"); shift
-    target_versions "$TARGET_OS" >/dev/null || error "Unknown target OS: $TARGET_OS"
+# The same settings feed the installer whether supplied by flags or the TUI.
+# Prompts run only on a real interactive terminal; pipes retain CLI behavior.
+ui_prompt() {
+    local answer
+    printf '  %s: ' "$1" >&2
+    IFS= read -r answer || error "Input cancelled"
+    printf '%s' "$answer"
+}
 
-    [ "$TARGET_OS" != redhat ] || { PARSE_SHIFT=0; return; }
-    { [ $# -gt 0 ] && { case "$1" in --*) false ;; *) true ;; esac; }; } || error "Missing version for $TARGET_OS"
-    TARGET_VER="$1"
-    [ -n "$TARGET_VER" ] && printf '%s\n' "$(target_versions "$TARGET_OS")" | tr ' ' '\n' | grep -Fxq -- "$TARGET_VER" || \
-        error "Unsupported $TARGET_OS version: $TARGET_VER (supported: $(target_versions "$TARGET_OS"))"
-    PARSE_SHIFT=1
+ui_setting() {
+    case "$3" in
+        CLI) ui_field "$1" "$2 [CLI - preset]" ;;
+        TUI) ui_field "$1" "$2 [TUI]" ;;
+        auto) ui_field "$1" "$2 [Auto-detected]" ;;
+        default) ui_field "$1" "$2 [Default]" ;;
+        *) error "Unknown setting origin: $3" ;;
+    esac
+}
+
+ui_display_url() {
+    local path="${1%%[?#]*}"
+    local display
+    display=$(printf '%s' "$path" | tr -d '\000-\037\177')
+    printf '%s\n' "$display" | sed 's#://[^/]*@#://[redacted]@#' | tr -d '\n'
+    [ "$path" = "$1" ] || printf ' [redacted]'
+}
+
+parse_host_request() {
+    if [ $# -gt 0 ]; then
+        case "$1" in
+            --*) ;;
+            *)
+                TARGET_OS=$(to_lower "$1"); shift
+                target_versions "$TARGET_OS" >/dev/null || error "Unknown target OS: $TARGET_OS"
+                if [ "$TARGET_OS" != redhat ] && [ $# -gt 0 ]; then
+                    case "$1" in --*) ;; *) TARGET_VER="$1"; shift ;; esac
+                fi
+                ;;
+        esac
+    fi
+    parse_host_options "$@"
+}
+
+ui_target_settings() {
+    local choice versions origin
+    if [ -n "$TARGET_OS" ]; then
+        ui_setting "Target OS" "$TARGET_OS" CLI
+    else
+        [ "$UI_TTY" = 1 ] || error "Missing target OS; run with --help"
+        ui_heading "  Select target operating system"
+        printf '  [1] Rocky Linux\n  [2] AlmaLinux\n  [3] Fedora\n  [4] Debian\n  [5] FreeBSD\n  [6] Red Hat Enterprise Linux (custom image)\n  [0] Cancel\n' >&2
+        choice=$(ui_prompt "Operating system") || error "Target selection cancelled"
+        case "$choice" in
+            1) TARGET_OS=rocky ;; 2) TARGET_OS=almalinux ;;
+            3) TARGET_OS=fedora ;; 4) TARGET_OS=debian ;;
+            5) TARGET_OS=freebsd ;; 6) TARGET_OS=redhat ;;
+            0) error "Installation cancelled" ;;
+            *) error "Invalid operating system selection" ;;
+        esac
+        ui_setting "Target OS" "$TARGET_OS" TUI
+    fi
+    if [ "$TARGET_OS" = redhat ]; then
+        ui_setting "Version" "From custom image" default
+        return 0
+    fi
+    versions=$(target_versions "$TARGET_OS") || error "Unknown target OS: $TARGET_OS"
+    origin=CLI
+    if [ -z "$TARGET_VER" ]; then
+        [ "$UI_TTY" = 1 ] || error "Missing version for $TARGET_OS"
+        case "$versions" in
+            *' '*)
+                TARGET_VER=$(ui_prompt "Version ($versions)") || error "Version selection cancelled"
+                origin=TUI ;;
+            *) TARGET_VER="$versions"; origin=default ;;
+        esac
+    fi
+    printf '%s\n' "$versions" | tr ' ' '\n' | grep -Fxq -- "$TARGET_VER" ||
+        error "Unsupported $TARGET_OS version: $TARGET_VER (supported: $versions)"
+    ui_setting "Version" "$TARGET_VER" "$origin"
+}
+
+ui_image_settings() {
+    local origin=CLI
+    if [ -z "$IMG_URL" ]; then
+        if [ "$UI_TTY" = 1 ]; then
+            if [ "$TARGET_OS" = redhat ]; then
+                IMG_URL=$(prompt_secret "  HTTPS image URL (hidden): ") || error "Image selection cancelled"
+            else
+                IMG_URL=$(prompt_secret "  Custom HTTPS image URL (Enter = official image, input hidden): ") || error "Image selection cancelled"
+            fi
+            origin=TUI
+        fi
+        if [ -z "$IMG_URL" ]; then
+            [ "$TARGET_OS" != redhat ] || error "redhat requires --img URL"
+            IMG_URL=$(get_default_image_url "$TARGET_OS" "$TARGET_VER")
+            IMAGE_BUILTIN=1
+            origin=default
+        fi
+    fi
+    case "$IMG_URL" in https://*) ;; *) error "Image URL must use HTTPS" ;; esac
+    if image_is_freebsd_raw && [ "$IMAGE_BUILTIN" != 1 ]; then
+        error "Custom RAW images require a trusted checksum; use the built-in FreeBSD RAW URL or a QCOW2 override"
+    fi
+    ui_setting "Image" "$(ui_display_url "$IMG_URL")" "$origin"
+}
+
+ui_disk_settings() {
+    local origin=CLI
+    if [ -z "$DISK" ]; then
+        ui_task "Detect current system disk" disk-detect auto_detect_disk
+        origin=auto
+    fi
+    ui_task "Validate target disk" disk prepare_target_disk
+    ui_setting "Target disk" "$DISK" "$origin"
+    if [ "$origin" = auto ]; then
+        ui_field "Reason" "$AUTO_DETECT_REASON"
+    fi
+    ui_task "Check disk capacity" capacity validate_target_capacity
+}
+
+ui_auth_settings() {
+    local key entered origin
+    if [ -n "$SSH_KEY_ARGS" ] || [ -n "$PASSWORD" ]; then
+        # Either CLI authentication method is complete; never prompt for
+        # an additional method or echo supplied secret/key material.
+        [ -z "$PASSWORD" ] || ui_setting "Root password" "Configured (hidden)" CLI
+        if [ -n "$SSH_KEY_ARGS" ]; then
+            key=$(printf '%s\n' "$SSH_KEY_ARGS" | awk '{print NF}')
+            ui_setting "SSH public keys" "$key supplied; validating" CLI
+        fi
+        for key in $SSH_KEY_ARGS; do append_ssh_key "$(printf '%s' "$key" | base64 -d)"; done
+    elif [ "$UI_TTY" = 1 ]; then
+        entered=$(prompt_secret "  SSH public key, path or HTTPS URL (Enter = password, input hidden): ") || error "Authentication cancelled"
+        if [ -n "$entered" ]; then
+            append_ssh_key "$entered"
+            ui_setting "SSH public keys" "Configured" TUI
+        fi
+    fi
+    prepare_credentials
+    if [ -n "$SSH_KEYS_ALL" ]; then
+        ui_field "Validated keys" "$(printf '%s\n' "$SSH_KEYS_ALL" | awk 'NF {n++} END {print n+0}')"
+    fi
+    origin=default
+    if [ -n "$SSH_PORT" ]; then
+        origin=CLI
+    elif [ "$UI_TTY" = 1 ]; then
+        SSH_PORT=$(ui_prompt "SSH port (Enter = 22)") || error "SSH port selection cancelled"
+        [ -z "$SSH_PORT" ] || origin=TUI
+    fi
+    if [ -n "$SSH_PORT" ]; then is_port_valid "$SSH_PORT" || error "Invalid SSH port: $SSH_PORT"; fi
+    ui_setting "SSH port" "${SSH_PORT:-22}" "$origin"
+}
+
+ui_optional_settings() {
+    local origin
+    origin=CLI
+    if [ -z "$WEB_PORT" ]; then
+        origin=default
+        if [ "$UI_TTY" = 1 ]; then
+            WEB_PORT=$(ui_prompt "Web port file (Enter = none)") || error "Web port selection cancelled"
+            [ -z "$WEB_PORT" ] || origin=TUI
+        fi
+    fi
+    if [ -n "$WEB_PORT" ]; then is_port_valid "$WEB_PORT" || error "Invalid web port: $WEB_PORT"; fi
+    ui_setting "Web port" "${WEB_PORT:-None}" "$origin"
+
+    origin=CLI
+    if [ -z "$FRPC_TOML" ]; then
+        origin=default
+        if [ "$UI_TTY" = 1 ]; then
+            FRPC_TOML=$(prompt_secret "  FRPC TOML path or HTTPS URL (Enter = none, input hidden): ") || error "FRPC selection cancelled"
+            [ -z "$FRPC_TOML" ] || origin=TUI
+        fi
+    fi
+    if [ -n "$FRPC_TOML" ]; then
+        case "$FRPC_TOML" in
+            https://*) ;;
+            http://*) error "FRPC config URL must use HTTPS" ;;
+            *) [ -f "$FRPC_TOML" ] && [ -r "$FRPC_TOML" ] || error "FRPC configuration is not a readable file" ;;
+        esac
+        ui_setting "FRPC config" "$(ui_display_url "$FRPC_TOML")" "$origin"
+    else
+        ui_setting "FRPC config" "None" "$origin"
+    fi
+
+    origin=CLI
+    if [ -z "$POST_INSTALL_HOOK" ]; then
+        origin=default
+        if [ "$UI_TTY" = 1 ]; then
+            POST_INSTALL_HOOK=$(ui_prompt "Post-install shell script path (Enter = none)") || error "Hook selection cancelled"
+            [ -z "$POST_INSTALL_HOOK" ] || origin=TUI
+        fi
+    fi
+    if [ -n "$POST_INSTALL_HOOK" ]; then
+        [ -f "$POST_INSTALL_HOOK" ] && [ -r "$POST_INSTALL_HOOK" ] || error "Post-install hook is not a readable file"
+        sh -n <"$POST_INSTALL_HOOK" || error "Post-install hook has invalid sh syntax"
+    fi
+    ui_setting "Post-install" "${POST_INSTALL_HOOK:-None}" "$origin"
 }
 
 append_ssh_key() {
@@ -4497,10 +4908,10 @@ ensure_supported_sector_size() {
 }
 
 prepare_target_disk() {
-    if [ -n "$DISK" ]; then
-        { case "$DISK" in /dev/*) true ;; *) false ;; esac; } || DISK="/dev/$DISK"
-    else
-        auto_detect_disk
+    [ -n "$DISK" ] || auto_detect_disk
+    { case "$DISK" in /dev/*) true ;; *) false ;; esac; } || DISK="/dev/$DISK"
+    if [ "$OS" = Linux ]; then
+        DISK=$(readlink -f "$DISK") || error "Cannot resolve the target disk path"
     fi
     validate_target_disk "$DISK"
     ensure_supported_sector_size
@@ -4511,7 +4922,7 @@ prepare_target_disk() {
 prepare_credentials() {
     local a b
     { [ -n "$PASSWORD" ] || [ -n "$SSH_KEYS_ALL" ]; } || {
-        echo "No --password or --ssh-key specified."
+        ui_notice "No authentication option supplied. Enter a root password or press Enter for a random one."
         a=$(prompt_secret "Root password (empty = random): ") || error "Cannot read root password"
         if [ -z "$a" ]; then
             PASSWORD=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 20 || true)
@@ -4530,49 +4941,83 @@ prepare_credentials() {
 }
 
 print_host_summary() {
-    echo
-    echo "====================== Reinstall plan ======================"
-    echo "Host:       $OS $ARCH"
-    echo "Target:     $TARGET_OS ${TARGET_VER:-}"
-    echo "Disk:       $DISK"
-    echo "Image:      $IMG_URL"
-    echo "Staging:    disk (erase before full image verification)"
-    echo "Hostname:   $(seed_hostname "$TARGET_OS")"
-    echo "SSH port:   ${SSH_PORT:-22}"
-    [ "$DISK_AUTO_SELECTED" != 1 ] || echo "Disk reason: $AUTO_DETECT_REASON"
-    if [ "$AUTO_PASSWORD" = 1 ]; then
-        echo "Generated root password: $PASSWORD_TO_DISPLAY"
-    else
-        echo "Password:   $([ -n "$PASSWORD_HASH" ] && echo configured || echo 'SSH-key only')"
+    local auth keys=0 disk_bytes
+    disk_bytes=$(get_disk_size_bytes "$DISK") || error "Cannot read target disk capacity"
+    if [ -n "$SSH_KEYS_ALL" ]; then
+        keys=$(printf '%s\n' "$SSH_KEYS_ALL" | awk 'NF {n++} END {print n+0}')
     fi
-    echo "============================================================"
+    if [ -n "$PASSWORD_HASH" ]; then
+        auth="Password"
+        [ "$keys" -eq 0 ] || auth="Password + SSH key"
+    else
+        auth="SSH key only"
+    fi
+    ui_heading "  REINSTALL PLAN"
+    ui_rule
+    ui_field "Current system" "$OS $ARCH"
+    ui_field "Target system" "$TARGET_OS ${TARGET_VER:-}"
+    ui_field "Target disk" "$DISK"
+    ui_field "Capacity" "$(awk -v n="$disk_bytes" 'BEGIN {printf "%.2f GB (%.2f GiB)",n/1000000000,n/1073741824}')"
+    ui_field "Firmware" "UEFI / one-time rescue boot"
+    ui_field "Staging" "Disk staging (destructive)"
+    ui_field "Image URL" "$(ui_display_url "$IMG_URL")"
+    ui_field "Hostname" "$(seed_hostname "$TARGET_OS")"
+    ui_field "SSH account" "root"
+    ui_field "SSH port" "${SSH_PORT:-22}"
+    ui_field "Authentication" "$auth"
+    ui_field "SSH keys" "$keys"
+    ui_field "Web port file" "${WEB_PORT:-None}"
+    ui_field "FRPC config" "$(ui_display_url "${FRPC_TOML:-None}")"
+    ui_field "Post-install" "${POST_INSTALL_HOOK:-None}"
+    ui_rule
+    if [ "$AUTO_PASSWORD" = 1 ]; then
+        ui_notice "Save this generated root password now:"
+        ui_field "Root password" "$PASSWORD_TO_DISPLAY"
+    fi
 }
 
 probe_remote_qcow_virtual_size() {
     local header size
     header=$(mktemp "${TMPDIR:-/tmp}/ddify-qcow.XXXXXX") || return 1
-    if { case "$IMG_URL" in *.xz) true ;; *) false ;; esac; }; then
+    if { case "${IMG_URL%%[?#]*}" in *.xz) true ;; *) false ;; esac; }; then
         if command -v curl >/dev/null 2>&1; then
             curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 \
-                --range 0-262143 "$IMG_URL" 2>/dev/null | xz -dc 2>/dev/null | head -c 72 >"$header" || true
+                --range 0-262143 "$IMG_URL" 2>/dev/null | xz --memlimit-decompress=128MiB -dc 2>/dev/null | head -c 104 >"$header" || true
         else
-            wget --https-only -qO- --header='Range: bytes=0-262143' "$IMG_URL" 2>/dev/null | \
-                xz -dc 2>/dev/null | head -c 72 >"$header" || true
+            wget --https-only -qO- --tries=1 --timeout=20 --header='Range: bytes=0-262143' "$IMG_URL" 2>/dev/null | \
+                xz --memlimit-decompress=128MiB -dc 2>/dev/null | head -c 104 >"$header" || true
         fi
     elif command -v curl >/dev/null 2>&1; then
         curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 \
-            --range 0-71 "$IMG_URL" 2>/dev/null | head -c 72 >"$header" || true
+            --range 0-103 "$IMG_URL" 2>/dev/null | head -c 104 >"$header" || true
     else
-        wget --https-only -qO- --header='Range: bytes=0-71' "$IMG_URL" 2>/dev/null | \
-            head -c 72 >"$header" || true
+        wget --https-only -qO- --tries=1 --timeout=20 --header='Range: bytes=0-103' "$IMG_URL" 2>/dev/null | \
+            head -c 104 >"$header" || true
     fi
-    if { [ $(wc -c <"$header") -ne 72 ] || [ "$(od -An -tx1 -N4 "$header" | tr -d '[:space:]')" != 514649fb ]; }; then
-        rm -f "$header"
-        return 1
-    fi
-    size=$(od -An -tu1 -j24 -N8 "$header" | awk '{for (i=1; i<=8; i++) n=n*256+$i; printf "%.0f\n", n}')
+    # Inspect only the fixed header. Full structural and filesystem checks use
+    # the existing qemu-img and NBD validation on the staged file.
+    size=$(od -An -v -tu1 "$header" | awk '
+        function word(first,last, result,i) {
+            for (i=first; i<=last; i++) result=result*256+b[i]
+            return result
+        }
+        { for (i=1; i<=NF; i++) b[++n]=$i }
+        END {
+            if (n < 72 || word(1,4) != 1363560955) exit 1
+            version=word(5,8)
+            if (version != 2 && version != 3) exit 1
+            if (word(9,20) != 0 || word(33,36) != 0) exit 1
+            cluster=word(21,24)
+            if (cluster < 9 || cluster > 21) exit 1
+            if (version == 3 &&
+                (n < 104 || word(73,79) != 0 || b[80] >= 32 ||
+                 int(b[80]/2)%4 != 0 || word(101,104) < 104 || word(101,104) > 2^cluster)) exit 1
+            size=word(25,32)
+            if (size < 512 || size > 9007199254740991) exit 1
+            printf "%.0f\n", size
+        }
+    ') || { rm -f "$header"; return 1; }
     rm -f "$header"
-    { match_ere "$size" '^[0-9]+$' && [ "$size" -gt 0 ]; } || return 1
     printf '%s\n' "$size"
 }
 
@@ -4587,13 +5032,18 @@ preflight_target_image_on_host() {
     { case "$IMG_URL" in https://*) true ;; *) false ;; esac; } || error "Target image URL must use HTTPS"
     info "Checking image URL before rebooting the current OS"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSIL --connect-timeout 15 --max-time 60 --proto '=https' --proto-redir '=https' "$IMG_URL" >/dev/null || \
-            error "Image URL preflight failed on host: $IMG_URL"
+        curl -fsSIL --connect-timeout 15 --max-time 60 --proto '=https' --proto-redir '=https' "$IMG_URL" >/dev/null 2>&1 || \
+            http_content_length "$IMG_URL" >/dev/null ||
+            error "Image URL preflight failed on host: $(ui_display_url "$IMG_URL")"
     elif command -v wget >/dev/null 2>&1; then
         wget --https-only --spider --tries=1 --timeout=20 "$IMG_URL" >/dev/null 2>&1 || \
-            error "Image URL preflight failed on host: $IMG_URL"
+            error "Image URL preflight failed on host: $(ui_display_url "$IMG_URL")"
     else
         error "No host downloader available for image URL preflight"
+    fi
+    if [ "$IMAGE_BUILTIN" = 0 ]; then
+        probe_remote_qcow_virtual_size >/dev/null ||
+            error "Unsupported or unreadable custom QCOW2 header"
     fi
 }
 
@@ -4622,33 +5072,36 @@ host_main() {
     { [ -f "$0" ] && [ -r "$0" ] && { case "$0" in /dev/fd/*) false ;; *) true ;; esac; } && { case "$0" in /proc/*/fd/*) false ;; *) true ;; esac; }; } ||
         error "Run from a local script file; piping or process substitution is unsupported"
 
-    parse_target "$@"
-    local skip=$((1 + PARSE_SHIFT))
-    shift "$skip"
-    parse_host_options "$@"
-
-    { [ "$TARGET_OS" != redhat ] || [ -n "$IMG_URL" ]; } || error "redhat requires --img URL"
-    { case "$IMG_URL" in http://*) false ;; *) true ;; esac; } || error "HTTP image URLs are not supported; use HTTPS"
+    parse_host_request "$@"
+    trap 'ui_exit "$?"' 0
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    ui_init
+    if [ "$UI_TTY" != 1 ]; then
+        [ -n "$TARGET_OS" ] || error "Missing target OS; run with --help"
+        [ "$TARGET_OS" = redhat ] || [ -n "$TARGET_VER" ] || error "Missing version for $TARGET_OS"
+        [ "$TARGET_OS" != redhat ] || [ -n "$IMG_URL" ] || error "redhat requires --img URL"
+    fi
+    ui_step 1 "Environment"
     detect_os_arch
     validate_supported_install_mode
-    ensure_dependencies
-    local key
-    for key in $SSH_KEY_ARGS; do append_ssh_key "$(printf '%s' "$key" | base64 -d)"; done
-    prepare_target_disk
-    check_secure_boot
-    prepare_credentials
-    if [ -z "$IMG_URL" ]; then
-        IMG_URL=$(get_default_image_url "$TARGET_OS" "$TARGET_VER")
-        IMAGE_BUILTIN=1
-    fi
-    if image_is_freebsd_raw && [ "$IMAGE_BUILTIN" != 1 ]; then
-        error "Custom RAW images require a trusted checksum; use the built-in FreeBSD RAW URL or a QCOW2 override"
-    fi
-    preflight_target_image_on_host
-    validate_target_capacity
+    ui_field "Host" "$OS $ARCH"
+    ui_task "Check host dependencies" dependencies ensure_dependencies
+    ui_task "Check Secure Boot" secure-boot check_secure_boot
+    ui_step 2 "Target disk and image"
+    ui_target_settings
+    ui_image_settings
+    ui_disk_settings
+    ui_task "Check target image URL" image-url preflight_target_image_on_host
+    ui_step 3 "Authentication and optional settings"
+    ui_auth_settings
+    ui_ok "Root authentication configured"
+    ui_optional_settings
+    ui_step 4 "Review and confirm"
     print_host_summary
-    warn "Rescue boot currently uses DHCPv4; static IP, VLAN and bonding are not migrated. Verify DHCP access before reboot."
-    warn "The apkovl contains password hash/configuration on the boot filesystem; FAT filesystems cannot enforce 0600 access."
+    ui_notice "DHCPv4 is required; static IP, VLAN and bonding are not migrated."
+    ui_notice "Local readers may access the apkovl on FAT boot filesystems."
     [ "$DISK_AUTO_SELECTED" != 1 ] || print_disk_candidates
     local answer choice=1 i
     if [ "$DISK_AUTO_SELECTED" = 1 ]; then
@@ -4660,12 +5113,15 @@ host_main() {
         done
         [ -n "$choice" ] || error "Selected disk is missing from candidate list"
     fi
-    printf 'WARNING: all data on %s will be destroyed before the full image is downloaded and verified.\n' "$DISK" >&2
+    ui_heading "  DESTRUCTIVE ACTION"
+    printf 'WARNING: all data on %s will be destroyed. Disk staging may erase it before the full image is verified.\n' "$DISK" >&2
     printf "Select [%s] to confirm, [0] to cancel: " "$choice" >&2
     IFS= read -r answer || error "Confirmation required"
     [ "$answer" = "$choice" ] || error "Destructive operation cancelled (use --disk to choose another device)"
 
     PASSWORD_TO_DISPLAY=""
+    ui_ok "Target disk confirmed: $DISK"
+    ui_step 5 "Prepare and reboot"
     prepare_and_boot_alpine_ram
 }
 
