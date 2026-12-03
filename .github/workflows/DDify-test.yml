@@ -14,10 +14,10 @@ on:
         type: string
         default: ''
   pull_request:
-    paths: ['ddify.sh', '.github/workflows/DDify-test.yml']
+    paths: ['ddify.sh', '.github/workflows/DDify-test.yml', '.github/tests/ddify-*']
   push:
     branches: [main]
-    paths: ['ddify.sh', '.github/workflows/DDify-test.yml']
+    paths: ['ddify.sh', '.github/workflows/DDify-test.yml', '.github/tests/ddify-*']
 permissions:
   contents: read
 jobs:
@@ -53,11 +53,12 @@ jobs:
               {target:"fedora",version:"44"},{target:"freebsd",version:"14"},
               {target:"freebsd",version:"15"},{target:"debian",version:"13"}]
               + (if $rhel then [{target:"redhat",version:""}] else [] end)) as $targets |
-            {include:[$sources[] as $source | $targets[] as $target | $source + $target]}
+            {include:([$sources[] as $source | $targets[] as $target | $source + $target]
+              + [{source:"rocky",target:"debian",version:"13",disk_bytes:"10000000000",disk_label:"10 GB",ram_mib:"768",interactive:"1"}])}
           ')
           printf 'cases=%s\n' "$cases" >> "$GITHUB_OUTPUT"
   reinstall:
-    name: ${{ matrix.source }} -> ${{ matrix.target }} ${{ matrix.version }} (${{ inputs.ram_mib || '720' }} MiB RAM, ${{ matrix.disk_label }})
+    name: ${{ matrix.source }} -> ${{ matrix.target }} ${{ matrix.version }} (${{ matrix.ram_mib || inputs.ram_mib || '720' }} MiB RAM, ${{ matrix.disk_label }})
     needs: matrix
     runs-on: ubuntu-26.04
     timeout-minutes: 120
@@ -69,8 +70,9 @@ jobs:
       TARGET_OS: ${{ matrix.target }}
       TARGET_VERSION: ${{ matrix.version }}
       RHEL_IMAGE_URL: ${{ inputs.rhel_image_url || '' }}
-      VM_RAM_MIB: ${{ inputs.ram_mib || '720' }}
+      VM_RAM_MIB: ${{ matrix.ram_mib || inputs.ram_mib || '720' }}
       VM_DISK_BYTES: ${{ matrix.disk_bytes }}
+      DDIFY_INTERACTIVE: ${{ matrix.interactive || '0' }}
       SCRIPT_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       SCRIPT_REF: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
@@ -263,13 +265,18 @@ jobs:
               validate_target_capacity() { :; }
               auto_detect_disk() { error "Unexpected disk auto-detection"; }
               parse_ssh_key() { printf '%s\n' "$1"; }
-              prompt_secret() { error "Unexpected password prompt with key preset"; }
+              prompt_secret() {
+                  case "$1" in
+                      *'Custom HTTPS image URL'*) printf 'https://example.test/custom.qcow2' ;;
+                      *'FRPC TOML path'*) : ;;
+                      *) error "Unexpected secret prompt with key preset: $1" ;;
+                  esac
+              }
               ui_prompt() {
                   case "$1" in
                       'Version (14 15)') printf '15' ;;
-                      'Custom HTTPS image URL (Enter = official image)') printf 'https://example.test/custom.qcow2' ;;
                       'SSH port (Enter = 22)') printf '2200' ;;
-                      'Web port file (Enter = none)'|'FRPC TOML path or HTTPS URL (Enter = none)'|'Post-install shell script path (Enter = none)') : ;;
+                      'Web port file (Enter = none)'|'Post-install shell script path (Enter = none)') : ;;
                       *) error "Unexpected prompt: $1" ;;
                   esac
               }
@@ -401,7 +408,7 @@ jobs:
               if (release_rescue_boot_media /dev/nonexistent); then exit 1; fi
           )
           (
-              DISK=/dev/nonexistent TARGET_OS=debian TEMP_STAGE_SIZE_BYTES=134217728
+              DISK=/dev/nonexistent TARGET_OS=debian TEMP_STAGE_SIZE_BYTES=134217728 IMAGE_BUILTIN=1
               get_disk_size_bytes() { printf '9499999744\n'; }
               resolve_target_disk_from_identity() { :; }
               validate_target_disk() { :; }
@@ -414,7 +421,7 @@ jobs:
               [ ! -e "$work/unexpected-wipe" ]
               assert_target_disk_idle() { :; }
               prepare_fixed_temp_staging_partition() { events="$events commit"; }
-              set_disk_download_limit() { :; }
+              set_image_download_limit() { :; }
               stage_source_image() { events="$events download"; }
               validate_staged_source() { events="$events validate"; }
               events=''
@@ -539,6 +546,9 @@ jobs:
           EOF
           sh "$helper_dir/test.sh"
           busybox ash "$helper_dir/test.sh"
+          sh .github/tests/ddify-regression.sh
+          busybox ash .github/tests/ddify-regression.sh
+          python3 .github/tests/ddify-terminal.py
       - name: Reinstall through QEMU serial root login and verify two boots
         shell: sh
         env:
@@ -964,8 +974,28 @@ jobs:
           } else {
               set target [format {%s %s} $env(TARGET_OS) $env(DDIFY_VERSION)]
           }
-          set command [format {printf '1\n' | env DDIFY_ASSUME_SECURE_BOOT_DISABLED=1 sh ddify.sh %s --disk %s --ssh-key /root/ddify-target.pub --web-port 18080; rc=$?; printf 'DDIFY_%%s:%%s\n' HOST_RC "$rc"} $target $env(DDIFY_DISK)]
-          send -- "$command\r"
+          if {$env(DDIFY_INTERACTIVE) eq "1"} {
+              proc answer {prompt value} {
+                  global spawn_id
+                  set timeout 300
+                  expect {
+                      -exact $prompt { send -- "$value\r" }
+                      timeout { die "Missing TUI prompt: $prompt" }
+                      eof { die "Serial connection closed during TUI" }
+                  }
+              }
+              checked [format {mkdir -p /dev/disk/by-id && ln -s '%s' /dev/disk/by-id/ddify-ci} $env(DDIFY_DISK)] DISK_ALIAS 60
+              set command [format {unset CI; env TERM=xterm NO_COLOR=1 DDIFY_ASSUME_SECURE_BOOT_DISABLED=1 sh ddify.sh %s --disk /dev/disk/by-id/ddify-ci --ssh-key /root/ddify-target.pub --web-port 18080; rc=$?; printf 'DDIFY_%%s:%%s\n' HOST_RC "$rc"} $target]
+              send -- "$command\r"
+              answer "Custom HTTPS image URL (Enter = official image, input hidden): " ""
+              answer "SSH port (Enter = 22): " ""
+              answer "FRPC TOML path or HTTPS URL (Enter = none, input hidden): " ""
+              answer "Post-install shell script path (Enter = none): " ""
+              answer {Select [1] to confirm, [0] to cancel: } "1"
+          } else {
+              set command [format {printf '1\n' | env DDIFY_ASSUME_SECURE_BOOT_DISABLED=1 sh ddify.sh %s --disk %s --ssh-key /root/ddify-target.pub --web-port 18080; rc=$?; printf 'DDIFY_%%s:%%s\n' HOST_RC "$rc"} $target $env(DDIFY_DISK)]
+              send -- "$command\r"
+          }
           set timeout 1800
           expect {
               -re {DDIFY_HOST_RC:([0-9]+)\r*\n} {

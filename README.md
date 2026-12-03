@@ -62,9 +62,9 @@ curl -fLO https://raw.githubusercontent.com/xujiegb/DDify/main/ddify.sh || \
 
 ### Step 3 · Start Reinstall / 开始重装
 
-The pre-reboot terminal wizard uses the system `/bin/sh` (including dash, BusyBox ash and FreeBSD sh), with no Bash or external TUI framework required. It guides you through environment checks, disk and image selection, authentication, confirmation, and rescue boot preparation. Non-interactive input and CI use plain text; `NO_COLOR=1` disables colors.
+The pre-reboot terminal wizard uses the system `/bin/sh` (including dash, BusyBox ash and FreeBSD sh), with no Bash or external TUI framework required. It guides you through environment checks, disk and image selection, authentication, confirmation, and rescue boot preparation. Non-interactive input uses plain text; `NO_COLOR=1` disables colors.
 
-重启前提供五阶段终端向导：环境检测、磁盘和镜像、身份认证、确认安装、重启准备。只需系统 `/bin/sh`，无需 Bash 或额外的 TUI 框架。管道和 CI 使用纯文本输出，可通过 `NO_COLOR=1` 关闭色彩。
+重启前提供五阶段终端向导：环境检测、磁盘和镜像、身份认证、确认安装、重启准备。只需系统 `/bin/sh`，无需 Bash 或额外的 TUI 框架。管道输入使用纯文本输出，可通过 `NO_COLOR=1` 关闭色彩。
 
 Run without arguments for interactive setup, or prefill any settings with the existing command-line options. Each supplied value is shown as `[CLI - preset]` and its prompt is skipped. Only missing settings are requested on an interactive terminal. Passwords and SSH key material are hidden; credentials and query strings in displayed URLs are redacted. The current system disk is automatically selected when `--disk` is omitted; specify `--disk` to override it. The final destructive confirmation is always required.
 
@@ -75,9 +75,9 @@ sh ddify.sh
 sh ddify.sh rocky 10 --disk /dev/vda --ssh-key /root/.ssh/id_ed25519.pub --ssh-port 2222
 ```
 
-**Warning / 警告:** DDify always uses disk staging. After you confirm the target disk, it erases the old system before the entire image is downloaded and verified. Back up your data first.
+**Warning / 警告:** Erasing the target disk is irreversible. Custom QCOW2 headers are checked before reboot and before erasing the target. Custom images that fit in the rescue workspace receive full layout checks before erasure. Built-in images and larger custom images use low-memory disk staging, which erases the old system before the entire image can be verified. Back up your data first.
 
-DDify 默认且仅使用磁盘暂存。确认目标磁盘后，脚本会在完整镜像下载和校验前擦除原系统，请先备份数据。
+擦除目标磁盘后无法回滚。自定义 QCOW2 镜像会在重启前和擦盘前检查镜像头。救援工作区能容纳的自定义镜像会在擦盘前检查完整布局。内置镜像和较大的自定义镜像走低内存磁盘暂存，完整校验会在擦除旧系统后进行。请先备份数据。
 
 ```sh
 sh ddify.sh rocky 10
